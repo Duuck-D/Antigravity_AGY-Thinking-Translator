@@ -1136,7 +1136,7 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
   assert.equal(deltas.length, 2);
   assert.deepEqual(sseRes.usage, { input_tokens: 50, cache_read_tokens: 0, output_tokens: 8, thinking_tokens: 0 });
 
-  // Auto-retry on HTTP 400 when stream_options, temperature, and stream are rejected
+  // Auto-retry on HTTP 400 when stream_options, temperature, max_tokens, and system role are rejected
   const seenBodies = [];
   const retryTranslator = createApiTranslator({
     fetcher: async (_url, opts) => {
@@ -1147,6 +1147,20 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
       }
       if (Object.prototype.hasOwnProperty.call(parsed, 'temperature')) {
         return { ok: false, status: 400, text: async () => '{"error":{"message":"Unsupported parameter: temperature"}}' };
+      }
+      if (Object.prototype.hasOwnProperty.call(parsed, 'max_tokens')) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":{"message":"Unsupported parameter: \'max_tokens\' is not supported with this model. Use \'max_completion_tokens\' instead."}}',
+        };
+      }
+      if (parsed.messages?.[0]?.role === 'system') {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":{"message":"Unsupported value: \'messages[0].role\' does not support \'system\'"}}',
+        };
       }
       return {
         ok: true,
@@ -1161,13 +1175,42 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
   });
   const retryRes = await retryTranslator.complete({
     baseUrl: 'https://api.example.com/v1',
-    model: 'o-mini',
+    model: 'gpt-6.3-astra',
     prompt: 'hi',
+    maxTokens: 16,
   });
   assert.equal(retryRes.text, '重试成功');
-  assert.equal(seenBodies.length, 3);
-  assert.equal(seenBodies[2].stream_options, undefined);
-  assert.equal(seenBodies[2].temperature, undefined);
+  assert.equal(seenBodies.length, 5);
+  assert.equal(seenBodies[4].stream_options, undefined);
+  assert.equal(seenBodies[4].temperature, undefined);
+  assert.equal(seenBodies[4].max_tokens, undefined);
+  assert.equal(seenBodies[4].max_completion_tokens, 256);
+  assert.equal(seenBodies[4].messages.length, 1);
+  assert.equal(seenBodies[4].messages[0].role, 'user');
+
+  // testConnection must omit max_tokens and max_completion_tokens
+  let testConnBody = null;
+  const testConnTranslator = createApiTranslator({
+    fetcher: async (_url, opts) => {
+      testConnBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({
+          choices: [{ message: { content: '好的' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 2 },
+        }),
+      };
+    },
+  });
+  const tcRes = await testConnTranslator.testConnection({
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-6.3-astra',
+  });
+  assert.equal(tcRes.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(testConnBody, 'max_tokens'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(testConnBody, 'max_completion_tokens'), false);
 
   // Remote URL uses proxy while loopback bypasses proxy
   let proxyHits = 0;
