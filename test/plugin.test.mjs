@@ -1045,6 +1045,9 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
   } = require('../lib/api-translator.js');
 
   assert.equal(normalizeSettings({ engine: ENGINE_API }).engine, ENGINE_API);
+  assert.equal(normalizeSettings({ apiReasoningEffort: 'none' }).apiReasoningEffort, 'none');
+  assert.equal(normalizeSettings({ apiReasoningEffort: 'LOW' }).apiReasoningEffort, 'low');
+  assert.equal(normalizeSettings({ apiReasoningEffort: 'invalid' }).apiReasoningEffort, '');
   assert.equal(
     normalizeSettings({ apiBaseUrl: '  https://api.example.com/v1\n', apiKey: ' sk-test\r\n ', apiModel: ' gpt-4o-mini\n' }).apiBaseUrl,
     'https://api.example.com/v1',
@@ -1188,7 +1191,23 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
   assert.equal(seenBodies[4].messages.length, 1);
   assert.equal(seenBodies[4].messages[0].role, 'user');
 
-  // testConnection must omit max_tokens and max_completion_tokens
+  // Second call reuses cached model quirks and succeeds on the very first attempt (no extra 400 round-trips)
+  const retryRes2 = await retryTranslator.complete({
+    baseUrl: 'https://api.example.com/v1',
+    model: 'gpt-6.3-astra',
+    prompt: 'hi again',
+    maxTokens: 16,
+  });
+  assert.equal(retryRes2.text, '重试成功');
+  assert.equal(seenBodies.length, 6);
+  assert.equal(seenBodies[5].stream_options, undefined);
+  assert.equal(seenBodies[5].temperature, undefined);
+  assert.equal(seenBodies[5].max_tokens, undefined);
+  assert.equal(seenBodies[5].max_completion_tokens, 256);
+  assert.equal(seenBodies[5].messages.length, 1);
+  assert.equal(seenBodies[5].messages[0].role, 'user');
+
+  // testConnection uses stream: true, omits system prompt and max_tokens/max_completion_tokens
   let testConnBody = null;
   const testConnTranslator = createApiTranslator({
     fetcher: async (_url, opts) => {
@@ -1196,11 +1215,8 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
       return {
         ok: true,
         status: 200,
-        headers: { get: () => 'application/json' },
-        text: async () => JSON.stringify({
-          choices: [{ message: { content: '好的' } }],
-          usage: { prompt_tokens: 10, completion_tokens: 2 },
-        }),
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+        text: async () => 'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n',
       };
     },
   });
@@ -1209,8 +1225,57 @@ test('api engine normalizes settings, handles SSE/JSON/retry/models/test, redact
     model: 'gpt-6.3-astra',
   });
   assert.equal(tcRes.ok, true);
+  assert.equal(tcRes.sample, 'OK');
+  assert.equal(testConnBody.stream, true);
+  assert.equal(testConnBody.messages.length, 1);
+  assert.equal(testConnBody.messages[0].role, 'user');
   assert.equal(Object.prototype.hasOwnProperty.call(testConnBody, 'max_tokens'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(testConnBody, 'max_completion_tokens'), false);
+
+  // reasoning_effort: value-level rejection caches per value while allowing other efforts; parameter-level rejection caches globally
+  const effSeen = [];
+  const effTranslator = createApiTranslator({
+    fetcher: async (_url, opts) => {
+      const parsed = JSON.parse(opts.body);
+      effSeen.push(parsed.reasoning_effort);
+      if (parsed.model === 'model-val-reject' && parsed.reasoning_effort === 'none') {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":{"message":"Unsupported value: \'reasoning_effort\' does not support \'none\'"}}',
+        };
+      }
+      if (parsed.model === 'model-param-reject' && Object.prototype.hasOwnProperty.call(parsed, 'reasoning_effort')) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"error":{"message":"Unsupported parameter: reasoning_effort"}}',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null) },
+        text: async () => 'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n',
+      };
+    },
+  });
+  const e1 = await effTranslator.testConnection({ baseUrl: 'https://api.example.com/v1', model: 'model-val-reject', reasoningEffort: 'none' });
+  assert.equal(e1.ok, true);
+  assert.equal(e1.ignoredReasoningEffort, true);
+  const e2 = await effTranslator.testConnection({ baseUrl: 'https://api.example.com/v1', model: 'model-val-reject', reasoningEffort: 'none' });
+  assert.equal(e2.ok, true);
+  assert.equal(e2.ignoredReasoningEffort, true);
+  const e3 = await effTranslator.testConnection({ baseUrl: 'https://api.example.com/v1', model: 'model-val-reject', reasoningEffort: 'low' });
+  assert.equal(e3.ok, true);
+  assert.equal(e3.ignoredReasoningEffort, false);
+  const e4 = await effTranslator.testConnection({ baseUrl: 'https://api.example.com/v1', model: 'model-param-reject', reasoningEffort: 'low' });
+  assert.equal(e4.ok, true);
+  assert.equal(e4.ignoredReasoningEffort, true);
+  const e5 = await effTranslator.testConnection({ baseUrl: 'https://api.example.com/v1', model: 'model-param-reject', reasoningEffort: 'high' });
+  assert.equal(e5.ok, true);
+  assert.equal(e5.ignoredReasoningEffort, true);
+  assert.deepEqual(effSeen, ['none', undefined, undefined, 'low', 'low', undefined, undefined]);
 
   // Remote URL uses proxy while loopback bypasses proxy
   let proxyHits = 0;
@@ -1275,9 +1340,11 @@ test('custom API integrates with AgyTranslationService, live-bridge, panel-serve
           return;
         }
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-        const out = isBatch
-          ? '<<<AG_TT_ITEM_0>>>\n第一段API译文\n<<<AG_TT_ITEM_1>>>\n第二段API译文'
-          : '单段API译文';
+        const out = userText === 'Reply with OK.'
+          ? 'OK'
+          : (isBatch
+              ? '<<<AG_TT_ITEM_0>>>\n第一段API译文\n<<<AG_TT_ITEM_1>>>\n第二段API译文'
+              : '单段API译文');
         const mid = Math.ceil(out.length / 2);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: out.slice(0, mid) } }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: out.slice(mid) } }] })}\n\n`);
@@ -1385,7 +1452,7 @@ test('custom API integrates with AgyTranslationService, live-bridge, panel-serve
       body: JSON.stringify({ baseUrl: apiBaseUrl, apiKey: 'sk-local-test', model: 'mock-a' }),
     })).json();
     assert.equal(tRes.ok, true);
-    assert.equal(tRes.sample, '好的');
+    assert.equal(tRes.sample, 'OK');
     assert.ok(tRes.latencyMs >= 1);
 
     // Panel routes require auth token
@@ -1412,10 +1479,12 @@ test('custom API integrates with AgyTranslationService, live-bridge, panel-serve
     assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'tt-bundle-api.js' }));
     const rendererSrc = readFileSync(join(PROJECT_ROOT, 'lib', 'tt-renderer.js'), 'utf8');
     assert.ok(rendererSrc.includes('tt-api-config-row'));
+    assert.ok(rendererSrc.includes('tt-api-reasoning-effort'));
     assert.ok(rendererSrc.includes("if (k === 'apiKey')"));
     assert.ok(rendererSrc.includes('shadow.activeElement !== apiKeyInput'));
     const sidecarHtml = readFileSync(join(PROJECT_ROOT, 'sidecars', 'translator', 'index.html'), 'utf8');
     assert.ok(sidecarHtml.includes('row-api-config'));
+    assert.ok(sidecarHtml.includes('opt-api-reasoning-effort'));
     assert.ok(sidecarHtml.includes('btn-fetch-api-models'));
     assert.ok(sidecarHtml.includes('btn-test-api'));
     assert.ok(sidecarHtml.includes('document.activeElement !== apiKeyEl'));

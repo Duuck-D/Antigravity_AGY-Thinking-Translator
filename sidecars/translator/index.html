@@ -300,6 +300,10 @@
             <input id="opt-api-model" type="text" placeholder="如：gpt-4o-mini / deepseek-chat" autocomplete="off" spellcheck="false" />
             <select id="opt-api-model-select" style="display:none;"></select>
           </div>
+          <div class="api-field">
+            <label class="muted" for="opt-api-reasoning-effort">推理强度（可选，推理模型调低可提速）</label>
+            <select id="opt-api-reasoning-effort"></select>
+          </div>
           <div class="api-test-row">
             <button id="btn-test-api" type="button" style="padding:5px 10px;font-size:11px;flex-shrink:0;">测试连接</button>
             <span id="opt-api-status" class="api-status" data-status="idle"></span>
@@ -393,6 +397,26 @@
       if (apiKeyEl && document.activeElement !== apiKeyEl) apiKeyEl.value = s.apiKey || '';
       const apiModelEl = $('opt-api-model');
       if (apiModelEl && document.activeElement !== apiModelEl) apiModelEl.value = s.apiModel || '';
+      const apiEffortEl = $('opt-api-reasoning-effort');
+      if (apiEffortEl) {
+        if (!apiEffortEl.options.length) {
+          const efforts = state.apiReasoningEfforts || [
+            { value: '', label: '默认（不传参数）' },
+            { value: 'none', label: 'None（关闭推理）' },
+            { value: 'minimal', label: 'Minimal（极低）' },
+            { value: 'low', label: 'Low（低）' },
+            { value: 'medium', label: 'Medium（中）' },
+            { value: 'high', label: 'High（高）' }
+          ];
+          for (const item of efforts) {
+            const opt = document.createElement('option');
+            opt.value = item.value;
+            opt.textContent = item.label;
+            apiEffortEl.appendChild(opt);
+          }
+        }
+        apiEffortEl.value = s.apiReasoningEffort || '';
+      }
 
       $('opt-enabled').checked = Boolean(s.enabled);
       $('opt-pretranslate').checked = Boolean(s.pretranslateCollapsed);
@@ -468,7 +492,8 @@
     const readApiInputs = () => ({
       apiBaseUrl: String($('opt-api-base-url').value || '').trim(),
       apiKey: String($('opt-api-key').value || '').trim(),
-      apiModel: String($('opt-api-model').value || '').trim()
+      apiModel: String($('opt-api-model').value || '').trim(),
+      apiReasoningEffort: String($('opt-api-reasoning-effort').value || '').trim()
     });
     for (const [id, field] of [
       ['opt-api-base-url', 'apiBaseUrl'],
@@ -496,6 +521,7 @@
       $('opt-api-model').value = chosen;
       void savePatch({ apiModel: chosen });
     };
+    $('opt-api-reasoning-effort').onchange = (e) => savePatch({ apiReasoningEffort: String(e.target.value || '').trim() });
     $('btn-fetch-api-models').onclick = async () => {
       const btn = $('btn-fetch-api-models');
       const cur = readApiInputs();
@@ -545,7 +571,8 @@
       if (
         cur.apiBaseUrl !== (s.apiBaseUrl || '') ||
         cur.apiKey !== (s.apiKey || '') ||
-        cur.apiModel !== (s.apiModel || '')
+        cur.apiModel !== (s.apiModel || '') ||
+        cur.apiReasoningEffort !== (s.apiReasoningEffort || '')
       ) {
         await savePatch(cur);
       }
@@ -554,10 +581,20 @@
       try {
         const res = await api('/api/custom-api/test', {
           method: 'POST',
-          body: JSON.stringify({ baseUrl: cur.apiBaseUrl, apiKey: cur.apiKey, model: cur.apiModel })
+          body: JSON.stringify({
+            baseUrl: cur.apiBaseUrl,
+            apiKey: cur.apiKey,
+            model: cur.apiModel,
+            reasoningEffort: cur.apiReasoningEffort
+          })
         });
         if (res?.ok) {
-          setApiStatus(`连接成功 · ${res.latencyMs}ms`, 'ok');
+          setApiStatus(
+            res.ignoredReasoningEffort
+              ? `连接成功 · ${res.latencyMs}ms（模型不支持该推理强度，已忽略）`
+              : `连接成功 · ${res.latencyMs}ms`,
+            'ok'
+          );
           await refresh();
         } else {
           setApiStatus(res?.error || '连接测试失败', 'error');
